@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 mod info;
+#[cfg(feature = "plugin")]
+pub mod plugin;
 mod reader;
 mod store;
 mod time;

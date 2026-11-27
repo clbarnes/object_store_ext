@@ -1,0 +1,22 @@
+[package]
+name = "object_store_plugin"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+object_store = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+url = "2.5.9"
+
+[features]
+default = ["memory", "fs"]
+memory = []
+fs = ["object_store/fs"]
+aws = ["object_store/aws"]
+gcp = ["object_store/gcp"]
+azure = ["object_store/azure"]
+http = ["object_store/http"]
+all = ["memory", "fs", "aws", "gcp", "azure", "http"]

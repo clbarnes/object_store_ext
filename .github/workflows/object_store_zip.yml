@@ -1,0 +1,68 @@
+name: object_store_zip
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "crates/object_store_zip/**"
+      # optional dependency (`plugin` feature)
+      - "crates/object_store_plugin/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/object_store_zip.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+  CRATE: object_store_zip
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt -p "$CRATE" -- --check
+
+  lint:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          ["--no-default-features", "", "--features plugin", "--all-features"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features }}
+      - run: cargo clippy -p "$CRATE" --all-targets ${{ matrix.features }}
+      - run: cargo doc -p "$CRATE" --no-deps ${{ matrix.features }}
+
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        features: ["", "--all-features"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features }}
+      - run: cargo test -p ${{ env.CRATE }} ${{ matrix.features }}

@@ -50,10 +50,17 @@ impl ObjectStore for Counting {
         let mut r = self.inner.get_opts(l, o).await?;
         let counter = Arc::clone(&self.bytes);
         // Re-chunk small, like a network stream, and count what is consumed.
-        let GetResultPayload::Stream(s) = std::mem::replace(
+        // The inner store is in-memory, so this is always a stream; but the
+        // `File` variant exists when object_store's `fs` feature is enabled
+        // (e.g. via feature unification in the workspace).
+        let s = match std::mem::replace(
             &mut r.payload,
             GetResultPayload::Stream(futures::stream::empty().boxed()),
-        );
+        ) {
+            GetResultPayload::Stream(s) => s,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("InMemory always returns a stream"),
+        };
         let s = s
             .map_ok(|b| {
                 let chunks: Vec<Result<Bytes>> = b
