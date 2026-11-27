@@ -1,0 +1,31 @@
+[package]
+name = "object_store_zip"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["deflate"]
+deflate = ["rc-zip/deflate"]
+deflate64 = ["rc-zip/deflate64"]
+bzip2 = ["rc-zip/bzip2"]
+lzma = ["rc-zip/lzma"]
+zstd = ["rc-zip/zstd"]
+
+[dependencies]
+rc-zip = "5.4.1"
+object_store = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { version = "0.4", default-features = false }
+jiff = { version = "1", default-features = false, features = ["std"] }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+# must match the version used by rc-zip, for its public parsers
+winnow = "0.5.36"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
