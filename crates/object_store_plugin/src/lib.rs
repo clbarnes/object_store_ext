@@ -1,34 +1,4 @@
-//! A registry of [`ObjectStore`] factories.
-//!
-//! Crates providing an object store expose a [`StoreFactory`]; applications
-//! collect the factories they want into a [`Registry`] and call
-//! [`Registry::build`] to construct whichever store accepts a given URL and
-//! configuration, like an extensible [`object_store::parse_url_opts`].
-//!
-//! There is no global registration: the application decides exactly which
-//! factories are available.
-//!
-//! ```
-//! use std::sync::Arc;
-//! use object_store::{memory::InMemory, path::Path};
-//! use object_store_plugin::{FactoryResult, Options, Registry, RegistryBuilder, StoreFactory, Url};
-//!
-//! fn memory(url: &Url, _opts: &Options, _reg: &Registry) -> FactoryResult {
-//!     if url.scheme() != "doctest-memory" {
-//!         return Ok(None);
-//!     }
-//!     let path = Path::from_url_path(url.path())?;
-//!     Ok(Some((Arc::new(InMemory::new()), path)))
-//! }
-//!
-//! let registry = RegistryBuilder::builtin()
-//!     .with(StoreFactory::new("doctest-memory", memory))
-//!     .build();
-//!
-//! let url = Url::parse("doctest-memory:///some/prefix").unwrap();
-//! let (store, path) = registry.build(&url, [("some_key", "some_value")]).unwrap();
-//! assert_eq!(path.as_ref(), "some/prefix");
-//! ```
+#![doc = include_str!("../README.md")]
 
 use std::{fmt, sync::Arc};
 
