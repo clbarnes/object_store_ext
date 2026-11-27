@@ -1,0 +1,41 @@
+# Git hooks, run by prek (https://prek.j178.dev).
+# Install with `prek install`; run manually with `prek run --all-files`.
+
+# General file hygiene, using prek's built-in implementations (no network needed).
+[[repos]]
+repo = "builtin"
+hooks = [
+    { id = "trailing-whitespace" },
+    { id = "end-of-file-fixer" },
+    { id = "mixed-line-ending", args = [
+        "--fix=lf",
+    ] },
+    { id = "check-merge-conflict" },
+    { id = "check-added-large-files", args = [
+        "--maxkb=1024",
+    ] },
+    { id = "check-toml" },
+    { id = "check-yaml" },
+    { id = "check-json" },
+]
+
+# Rust tooling. Uses the toolchain on PATH; cargo selects files itself,
+# so hooks only run when Rust or Cargo files are staged.
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "cargo fmt"
+language = "system"
+entry = "cargo fmt --all -- --check"
+files = '(\.rs|Cargo\.toml)$'
+pass_filenames = false
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy"
+language = "system"
+entry = "cargo clippy --workspace --all-targets --all-features --fix --allow-dirty -- -D warnings"
+files = '(\.rs|Cargo\.toml|Cargo\.lock)$'
+pass_filenames = false
