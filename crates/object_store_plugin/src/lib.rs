@@ -135,6 +135,15 @@ impl RegistryBuilder {
     }
 }
 
+impl IntoIterator for RegistryBuilder {
+    type Item = StoreFactory;
+    type IntoIter = std::vec::IntoIter<StoreFactory>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.factories.into_iter()
+    }
+}
+
 impl Extend<StoreFactory> for RegistryBuilder {
     fn extend<T: IntoIterator<Item = StoreFactory>>(&mut self, iter: T) {
         self.factories.extend(iter);
@@ -145,6 +154,14 @@ impl FromIterator<StoreFactory> for RegistryBuilder {
     fn from_iter<T: IntoIterator<Item = StoreFactory>>(iter: T) -> Self {
         Self {
             factories: iter.into_iter().collect(),
+        }
+    }
+}
+
+impl From<&Registry> for RegistryBuilder {
+    fn from(r: &Registry) -> Self {
+        Self {
+            factories: r.factories.clone(),
         }
     }
 }
