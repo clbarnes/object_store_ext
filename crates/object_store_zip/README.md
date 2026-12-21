@@ -1,6 +1,6 @@
 # object_store_zip
 
-An read-only [`object_store`](https://crates.io/crates/object_store) implementation for a single zip archive on any kind of storage.
+An read-only [`object_store::ObjectStore`](https://crates.io/crates/object_store) implementation for a single zip archive on any kind of storage.
 
 The [ZipStore] wraps any other `object_store` implementation to handle IO.
 
@@ -55,16 +55,18 @@ let zip = ZipStore::builder(inner, Path::from("data/archive.zip"))
 # fn main() {}
 ```
 
-Archive metadata is available once the store is prepared:
+Archive metadata is available once the store is prepared. Use `head` for
+individual files without additional I/O:
 
 ```rust
 # use object_store_zip::ZipStore;
+# use object_store::ObjectStoreExt;
 # async fn example(zip: ZipStore) -> object_store::Result<()> {
 zip.prepare().await?;
-let info = zip.archive_info().unwrap();
-for entry in &info.entries {
-    println!("{} ({} bytes)", entry.name, entry.uncompressed_size);
-}
+println!("Archive size: {} bytes", zip.archive_meta().unwrap().size);
+println!("Comment: {}", zip.archive_comment().unwrap());
+let file = zip.head(&"dir/file.txt".into()).await?;
+println!("{} ({} bytes)", file.location, file.size);
 # Ok(())
 # }
 # fn main() {}

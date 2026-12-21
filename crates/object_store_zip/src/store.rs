@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -20,9 +20,7 @@ use tokio::sync::OnceCell;
 use winnow::error::{ErrMode, Needed};
 use winnow::{Parser, Partial};
 
-use crate::info::{ArchiveInfo, EntryInfo};
 use crate::reader::{SequentialReader, Source};
-use crate::time::to_chrono;
 
 const STORE: &str = "ZipStore";
 
@@ -75,31 +73,34 @@ pub struct ZipStore {
 struct Inner {
     store: Arc<dyn ObjectStore>,
     location: Path,
-    expected: Expected,
+    expected: GetOptions,
     /// Populated at most once, by [`Inner::prepare`].
     prepared: OnceCell<Prepared>,
 }
 
-/// Expected metadata of the archive, checked by [`ZipStore::prepare`].
-///
-/// Mirrors the conditional fields of [`GetOptions`], and is checked with
-/// [`GetOptions::check_preconditions`] so the semantics are identical.
-#[derive(Debug, Clone, Default)]
-struct Expected {
-    e_tag: Option<String>,
-    modified_since: Option<DateTime<Utc>>,
-    unmodified_since: Option<DateTime<Utc>>,
+fn to_chrono(ts: jiff::Timestamp) -> DateTime<Utc> {
+    let ns = ts.as_nanosecond();
+    DateTime::from_timestamp(
+        ns.div_euclid(1_000_000_000) as i64,
+        ns.rem_euclid(1_000_000_000) as u32,
+    )
+    .expect("jiff timestamps fit in chrono")
 }
 
-impl Expected {
-    fn check(&self, meta: &ObjectMeta) -> Result<()> {
-        GetOptions {
-            if_match: self.e_tag.clone(),
-            if_modified_since: self.modified_since,
-            if_unmodified_since: self.unmodified_since,
-            ..Default::default()
-        }
-        .check_preconditions(meta)
+#[test]
+fn timestamp_conversion() {
+    use jiff::Timestamp;
+    for ts in [
+        Timestamp::MIN,
+        Timestamp::new(-1, -500_000_000).unwrap(),
+        Timestamp::UNIX_EPOCH,
+        Timestamp::new(1, 123_456_789).unwrap(),
+        Timestamp::MAX,
+    ] {
+        let dt = to_chrono(ts);
+        let ns =
+            i128::from(dt.timestamp()) * 1_000_000_000 + i128::from(dt.timestamp_subsec_nanos());
+        assert_eq!(ns, ts.as_nanosecond());
     }
 }
 
@@ -107,14 +108,21 @@ impl Expected {
 struct Prepared {
     source: Source,
     archive_meta: ObjectMeta,
-    info: ArchiveInfo,
-    files: BTreeMap<Path, File>,
+    comment: Box<str>,
+    /// Unique paths in lexicographic order, immutable after preparation.
+    files: Vec<File>,
 }
 
 struct File {
     entry: Entry,
     /// Absolute data offset, shared by concurrent ranged reads of this file.
     data_offset: OnceCell<u64>,
+}
+
+impl File {
+    fn path(&self) -> Path {
+        Path::parse(&self.entry.name).expect("validated during preparation")
+    }
 }
 
 impl fmt::Debug for ZipStore {
@@ -138,7 +146,7 @@ impl fmt::Display for ZipStore {
 pub struct ZipStoreBuilder {
     store: Arc<dyn ObjectStore>,
     location: Path,
-    expected: Expected,
+    expected: GetOptions,
 }
 
 impl ZipStoreBuilder {
@@ -147,7 +155,7 @@ impl ZipStoreBuilder {
         Self {
             store,
             location,
-            expected: Expected::default(),
+            expected: GetOptions::default(),
         }
     }
 
@@ -159,7 +167,7 @@ impl ZipStoreBuilder {
     ///
     /// When set, [`with_unmodified_since`](Self::with_unmodified_since) is ignored.
     pub fn with_etag(mut self, e_tag: impl Into<String>) -> Self {
-        self.expected.e_tag = Some(e_tag.into());
+        self.expected.if_match = Some(e_tag.into());
         self
     }
 
@@ -169,7 +177,7 @@ impl ZipStoreBuilder {
     /// [`ZipStore::prepare`] fails with [`Error::NotModified`] if the archive's
     /// last-modified time is at or before `since`.
     pub fn with_modified_since(mut self, since: jiff::Timestamp) -> Self {
-        self.expected.modified_since = Some(to_chrono(since));
+        self.expected.if_modified_since = Some(to_chrono(since));
         self
     }
 
@@ -180,7 +188,7 @@ impl ZipStoreBuilder {
     /// last-modified time is after `since`.
     /// Ignored if [`with_etag`](Self::with_etag) is set.
     pub fn with_unmodified_since(mut self, since: jiff::Timestamp) -> Self {
-        self.expected.unmodified_since = Some(to_chrono(since));
+        self.expected.if_unmodified_since = Some(to_chrono(since));
         self
     }
 
@@ -225,9 +233,9 @@ impl ZipStore {
         self.inner.prepared.initialized()
     }
 
-    /// Metadata of the zip archive's contents, from its central directory, if prepared.
-    pub fn archive_info(&self) -> Option<&ArchiveInfo> {
-        self.inner.prepared.get().map(|p| &p.info)
+    /// The archive comment, or `None` before preparation. An absent comment is `""`.
+    pub fn archive_comment(&self) -> Option<&str> {
+        self.inner.prepared.get().map(|p| p.comment.as_ref())
     }
 
     /// Metadata of the zip archive itself in the wrapped store, if prepared.
@@ -250,11 +258,11 @@ impl Prepared {
     async fn load(
         store: Arc<dyn ObjectStore>,
         location: Path,
-        expected: &Expected,
+        expected: &GetOptions,
     ) -> Result<Self> {
         tracing::debug!(%location, "reading zip central directory");
         let archive_meta = store.head(&location).await?;
-        expected.check(&archive_meta)?;
+        expected.check_preconditions(&archive_meta)?;
         let source = Source {
             store,
             location,
@@ -263,10 +271,9 @@ impl Prepared {
             version: archive_meta.version.clone(),
         };
         let archive = read_archive(&source).await?;
-        let mut entries = Vec::new();
-        let mut visible = BTreeMap::new();
-        for (idx, entry) in archive.entries().enumerate() {
-            entries.push(EntryInfo::from_entry(entry, None));
+        let entries = archive.entries();
+        let mut visible = Vec::with_capacity(entries.size_hint().0);
+        for (idx, entry) in entries.enumerate() {
             if !matches!(entry.kind(), rc_zip::EntryKind::File) {
                 continue;
             }
@@ -275,53 +282,75 @@ impl Prepared {
                 continue;
             };
             match Path::parse(name) {
-                Ok(p) => {
-                    if visible.insert(p, (idx, entry)).is_some() {
-                        tracing::warn!(name, "duplicate zip entry; using the last");
-                    }
+                Ok(path) => {
+                    let key = name.trim_matches('/');
+                    debug_assert_eq!(key, path.as_ref());
+                    visible.push((key, idx, entry));
                 }
                 Err(e) => tracing::warn!(name, error = %e, "skipping zip entry with invalid path"),
             }
         }
 
-        // Only the last entry for each path is exposed as a file.
+        // Sort lightweight references before cloning entries. Put the last central
+        // directory entry first within each group so dedup keeps it.
+        visible.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| b.1.cmp(&a.1)));
+        visible.dedup_by(|a, b| {
+            if a.0 != b.0 {
+                return false;
+            }
+            tracing::warn!(name = %a.0, "duplicate zip entry; using the last");
+            true
+        });
         let files = visible
             .into_iter()
-            .map(|(path, (idx, entry))| {
-                entries[idx].path = Some(path.clone());
-                let file = File {
-                    entry: entry.clone(),
+            .map(|(key, _, entry)| {
+                let mut entry = entry.clone();
+                if entry.name != key {
+                    entry.name.clear();
+                    entry.name.push_str(key);
+                }
+                File {
+                    entry,
                     data_offset: OnceCell::new(),
-                };
-                (path, file)
+                }
             })
             .collect();
-        let info = ArchiveInfo {
-            size: archive.size(),
-            comment: archive.comment().to_owned(),
-            encoding: archive.encoding().into(),
-            entries,
-        };
 
         Ok(Self {
             source,
             archive_meta,
-            info,
+            comment: archive.comment().into(),
             files,
         })
     }
 
-    fn lookup(&self, location: &Path) -> Result<&File> {
-        self.files.get(location).ok_or_else(|| not_found(location))
+    fn find(&self, location: &Path) -> Option<&File> {
+        let idx = self
+            .files
+            .binary_search_by(|file| file.entry.name.as_str().cmp(location.as_ref()))
+            .ok()?;
+        Some(&self.files[idx])
     }
 
-    fn object_meta(&self, location: &Path, entry: &Entry) -> ObjectMeta {
+    fn descendants(&self, prefix: &Path) -> &[File] {
+        if prefix == &Path::ROOT {
+            return &self.files;
+        }
+        // Search for "dir/", not "dir": e.g. "dir.txt" sorts between them.
+        let start = format!("{prefix}/");
+        let lo = self.files.partition_point(|file| file.entry.name < start);
+        let tail = &self.files[lo..];
+        let len = tail.partition_point(|file| file.entry.name.starts_with(&start));
+        &tail[..len]
+    }
+
+    fn object_meta(&self, location: Path, entry: &Entry) -> ObjectMeta {
         let e_tag = match &self.archive_meta.e_tag {
             Some(t) => format!("{t}:{:x}:{:08x}", entry.header_offset, entry.crc32),
             None => format!("{:x}:{:08x}", entry.header_offset, entry.crc32),
         };
         ObjectMeta {
-            location: location.clone(),
+            location,
             last_modified: entry.modified,
             size: entry.uncompressed_size,
             e_tag: Some(e_tag),
@@ -379,10 +408,12 @@ impl Prepared {
     }
 
     fn list(&self, prefix: Option<&Path>) -> Vec<Result<ObjectMeta>> {
-        self.files
-            .iter()
-            .filter(|(p, _)| prefix.is_none_or(|pre| p.prefix_matches(pre)))
-            .map(|(p, file)| Ok(self.object_meta(p, &file.entry)))
+        prefix
+            .filter(|p| *p != &Path::ROOT)
+            .and_then(|p| self.find(p))
+            .into_iter()
+            .chain(self.descendants(prefix.unwrap_or(&Path::ROOT)))
+            .map(|file| Ok(self.object_meta(file.path(), &file.entry)))
             .collect()
     }
 
@@ -391,17 +422,16 @@ impl Prepared {
         let prefix = prefix.unwrap_or(&root);
         let mut common_prefixes = BTreeSet::new();
         let mut objects = Vec::new();
-        for (path, file) in &self.files {
-            let Some(mut rest) = path.prefix_match(prefix) else {
+        for file in self.descendants(prefix) {
+            let rest = file.entry.name[prefix.as_ref().len()..].trim_start_matches('/');
+            if rest.is_empty() {
                 continue;
-            };
-            let Some(first) = rest.next() else {
-                continue;
-            };
-            if rest.next().is_some() {
-                common_prefixes.insert(prefix.clone().join(first));
+            }
+            if let Some((first, _)) = rest.split_once('/') {
+                let part = object_store::path::PathPart::parse(first).expect("validated path");
+                common_prefixes.insert(prefix.clone().join(part));
             } else {
-                objects.push(self.object_meta(path, &file.entry));
+                objects.push(self.object_meta(file.path(), &file.entry));
             }
         }
         ListResult {
@@ -512,9 +542,9 @@ impl ObjectStore for ZipStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let prep = self.inner.prepare().await?;
-        let file = prep.lookup(location)?;
+        let file = prep.find(location).ok_or_else(|| not_found(location))?;
         let entry = &file.entry;
-        let meta = prep.object_meta(location, entry);
+        let meta = prep.object_meta(location.clone(), entry);
         options.check_preconditions(&meta)?;
 
         let range = match &options.range {

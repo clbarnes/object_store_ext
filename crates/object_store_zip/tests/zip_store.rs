@@ -13,7 +13,7 @@ use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, Result,
 };
-use object_store_zip::{Compression, Encoding, EntryKind, ZipStore};
+use object_store_zip::ZipStore;
 use zip::write::SimpleFileOptions;
 
 /// Counts bytes actually pulled from the inner store's response streams,
@@ -102,6 +102,7 @@ fn big(n: usize, seed: u8) -> Vec<u8> {
 
 fn make_zip() -> Vec<u8> {
     let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.set_comment("archive comment").unwrap();
     let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let deflated =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -127,6 +128,7 @@ async fn setup() -> (Arc<Counting>, ZipStore, u64) {
     store.put(&loc, zip.into()).await.unwrap();
     let zs = ZipStore::new(store.clone(), loc);
     assert!(!zs.is_prepared());
+    assert!(zs.archive_comment().is_none());
     assert_eq!(store.bytes.load(Ordering::SeqCst), 0);
     zs.prepare().await.unwrap();
     let after = store.bytes.load(Ordering::SeqCst);
@@ -147,7 +149,7 @@ async fn lazy_prepare_on_op() {
     );
     assert_eq!(a.unwrap().objects.len(), 1);
     assert_eq!(b.unwrap().len(), 3);
-    assert!(zs.archive_info().is_some());
+    assert_eq!(zs.archive_comment(), Some("archive comment"));
 
     let missing = ZipStore::new(store, "nope.zip".into());
     assert!(missing.list_with_delimiter(None).await.is_err());
@@ -155,16 +157,73 @@ async fn lazy_prepare_on_op() {
 }
 
 #[tokio::test]
+async fn normalized_file_keys() {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let method = if cfg!(feature = "deflate") {
+        zip::CompressionMethod::Deflated
+    } else {
+        zip::CompressionMethod::Stored
+    };
+    let options = SimpleFileOptions::default().compression_method(method);
+    for name in ["dir/a%20b", "other", "/dir/a%20b"] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(name.as_bytes()).unwrap();
+    }
+    let zip = writer.finish().unwrap().into_inner();
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("archive.zip");
+    store.put(&path, zip.into()).await.unwrap();
+    let zs = ZipStore::new(store, path);
+    let key = Path::parse("dir/a%20b").unwrap();
+    let data = zs.get(&key).await.unwrap().bytes().await.unwrap();
+    assert_eq!(zs.archive_comment(), Some(""));
+    assert_eq!(data, &b"/dir/a%20b"[..]);
+    assert_eq!(zs.head(&key).await.unwrap().location, key);
+    let listing = zs.list_with_delimiter(Some(&"dir".into())).await.unwrap();
+    assert_eq!(listing.objects.len(), 1);
+    assert_eq!(listing.objects[0].location, key);
+}
+
+#[tokio::test]
+async fn sorted_prefix_ranges() {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for name in ["dir/z", "dir.txt", "dir", "dir/a/b", "directory", "dir/a"] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(name.as_bytes()).unwrap();
+    }
+    let zip = writer.finish().unwrap().into_inner();
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("archive.zip");
+    store.put(&path, zip.into()).await.unwrap();
+    let zs = ZipStore::new(store, path);
+    let prefix = Path::from("dir");
+    let matches: Vec<_> = zs
+        .list(Some(&prefix))
+        .map_ok(|m| m.location.to_string())
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(matches, ["dir", "dir/a", "dir/a/b", "dir/z"]);
+    let listing = zs.list_with_delimiter(Some(&prefix)).await.unwrap();
+    assert_eq!(listing.common_prefixes, [Path::from("dir/a")]);
+    assert_eq!(listing.objects.len(), 2);
+    assert_eq!(listing.objects[0].location, Path::from("dir/a"));
+    assert_eq!(listing.objects[1].location, Path::from("dir/z"));
+    let mut partial = zs.list(Some(&"di".into()));
+    assert!(partial.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn list_and_read() {
     let (_, zs, _) = setup().await;
 
-    let mut all: Vec<_> = zs
+    let all: Vec<_> = zs
         .list(None)
         .map_ok(|m| m.location.to_string())
         .try_collect()
         .await
         .unwrap();
-    all.sort();
     assert_eq!(all, ["a/b/deflated.bin", "a/stored.bin", "top.txt"]);
 
     let lr = zs.list_with_delimiter(Some(&"a".into())).await.unwrap();
@@ -259,28 +318,21 @@ async fn stored_header_is_cached() {
 }
 
 #[tokio::test]
-async fn archive_info() {
+async fn archive_metadata() {
     let (_, zs, len) = setup().await;
-    let info = zs.archive_info().unwrap();
-    assert_eq!(info.size, len);
-    assert_eq!(info.encoding, Encoding::Utf8);
-    assert_eq!(info.entries.len(), 4);
-
-    let dir = &info.entries[0];
-    assert_eq!(dir.kind, EntryKind::Directory);
-    assert_eq!(dir.path, None);
-
-    let stored = &info.entries[1];
-    assert_eq!(stored.path, Some(Path::from("a/stored.bin")));
-    assert_eq!(stored.kind, EntryKind::File);
-    assert_eq!(stored.compression, Compression::Store);
-    assert_eq!(stored.uncompressed_size, 1_000_000);
-    assert_eq!(stored.compressed_size, 1_000_000);
-
-    let deflated = &info.entries[2];
-    assert_eq!(deflated.compression, Compression::Deflate);
-    assert!(deflated.compressed_size < deflated.uncompressed_size);
-    assert!(!deflated.encrypted);
+    assert_eq!(zs.archive_meta().unwrap().size, len);
+    assert_eq!(zs.archive_comment(), Some("archive comment"));
+    for path in ["a", "missing"] {
+        assert!(matches!(
+            zs.head(&path.into()).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+    for path in ["a/stored.bin", "a/b/deflated.bin"] {
+        let meta = zs.head(&path.into()).await.unwrap();
+        assert_eq!(meta.location, Path::from(path));
+        assert_eq!(meta.size, 1_000_000);
+    }
 }
 
 #[tokio::test]

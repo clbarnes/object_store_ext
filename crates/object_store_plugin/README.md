@@ -64,3 +64,17 @@ let url = Url::parse("mystore:///some/prefix").unwrap();
 let (store, path) = registry.build(&url, [("key", "value")]).unwrap();
 assert_eq!(path.as_ref(), "some/prefix");
 ```
+
+## Extending another crate's registry
+
+`RegistryBuilder::from` copies the factories from a borrowed registry. The
+original registry stays immutable. To override a built-in for selected URLs,
+use a higher priority and return `Ok(None)` for URLs the override should skip.
+
+```rust
+use object_store_plugin::{Registry, RegistryBuilder, StoreFactory};
+
+fn extend(base: &Registry, custom: StoreFactory) -> Registry {
+    RegistryBuilder::from(base).with(custom.with_priority(10)).build()
+}
+```

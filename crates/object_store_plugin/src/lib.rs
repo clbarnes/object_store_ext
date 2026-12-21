@@ -120,7 +120,7 @@ impl RegistryBuilder {
 
     /// Add a factory, by value, for chaining.
     pub fn with(mut self, factory: StoreFactory) -> Self {
-        self.factories.push(factory);
+        self.add(factory);
         self
     }
 
@@ -135,29 +135,13 @@ impl RegistryBuilder {
     }
 }
 
-impl IntoIterator for RegistryBuilder {
-    type Item = StoreFactory;
-    type IntoIter = std::vec::IntoIter<StoreFactory>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.factories.into_iter()
-    }
-}
-
 impl Extend<StoreFactory> for RegistryBuilder {
     fn extend<T: IntoIterator<Item = StoreFactory>>(&mut self, iter: T) {
         self.factories.extend(iter);
     }
 }
 
-impl FromIterator<StoreFactory> for RegistryBuilder {
-    fn from_iter<T: IntoIterator<Item = StoreFactory>>(iter: T) -> Self {
-        Self {
-            factories: iter.into_iter().collect(),
-        }
-    }
-}
-
+/// Start with a copy of another registry's factories, leaving it unchanged.
 impl From<&Registry> for RegistryBuilder {
     fn from(r: &Registry) -> Self {
         Self {
@@ -184,13 +168,6 @@ impl Registry {
     /// The factories, in the order they are tried.
     pub fn factories(&self) -> &[StoreFactory] {
         &self.factories
-    }
-
-    /// A builder containing this registry's factories, to extend it.
-    pub fn to_builder(&self) -> RegistryBuilder {
-        RegistryBuilder {
-            factories: self.factories.clone(),
-        }
     }
 
     /// Try each factory in priority order, returning the first store built
@@ -239,13 +216,9 @@ impl Registry {
 
 impl FromIterator<StoreFactory> for Registry {
     fn from_iter<T: IntoIterator<Item = StoreFactory>>(iter: T) -> Self {
-        iter.into_iter().collect::<RegistryBuilder>().build()
-    }
-}
-
-impl From<RegistryBuilder> for Registry {
-    fn from(b: RegistryBuilder) -> Self {
-        b.build()
+        let mut builder = Self::builder();
+        builder.extend(iter);
+        builder.build()
     }
 }
 
@@ -314,6 +287,29 @@ mod tests {
             reg.build(&url("nope:///a"), none()),
             Err(Error::NoFactory { .. })
         ));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn extend_registry_with_same_scheme() {
+        fn custom(url: &Url, _: &Options, _: &Registry) -> FactoryResult {
+            if url.scheme() == "memory" && url.path() == "/special" {
+                return Ok(Some((Arc::new(InMemory::new()), Path::from("custom"))));
+            }
+            Ok(None)
+        }
+
+        let base = RegistryBuilder::builtin().build();
+        let extended = RegistryBuilder::from(&base)
+            .with(StoreFactory::new("custom", custom).with_priority(1))
+            .build();
+        let resolve = |registry: &Registry, path: &str| {
+            let url = url(&format!("memory:///{path}"));
+            registry.build(&url, [] as [(&str, &str); 0]).unwrap().1
+        };
+        assert_eq!(resolve(&extended, "special"), Path::from("custom"));
+        assert_eq!(resolve(&extended, "other"), Path::from("other"));
+        assert_eq!(resolve(&base, "special"), Path::from("special"));
     }
 
     #[test]
