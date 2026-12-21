@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -67,6 +67,7 @@ fn not_found(path: &Path) -> Error {
 ///
 /// Uncompressed ("stored") entries support efficient ranged reads;
 /// ranged reads on compressed entries must decompress from the start of the entry.
+#[derive(Clone)]
 pub struct ZipStore {
     inner: Arc<Inner>,
 }
@@ -76,7 +77,7 @@ struct Inner {
     location: Path,
     expected: Expected,
     /// Populated at most once, by [`Inner::prepare`].
-    prepared: OnceCell<Arc<Prepared>>,
+    prepared: OnceCell<Prepared>,
 }
 
 /// Expected metadata of the archive, checked by [`ZipStore::prepare`].
@@ -107,13 +108,13 @@ struct Prepared {
     source: Source,
     archive_meta: ObjectMeta,
     info: ArchiveInfo,
-    /// Entries of the archive, for indexed access.
-    entries: Vec<Entry>,
-    /// Map from path in the zip to index in the archive's entries.
-    files: BTreeMap<Path, usize>,
-    /// Absolute offset of entry data, after parsing local headers.
-    /// A cell is inserted on first request, so concurrent callers share one fetch.
-    data_offsets: Mutex<HashMap<usize, Arc<OnceCell<u64>>>>,
+    files: BTreeMap<Path, File>,
+}
+
+struct File {
+    entry: Entry,
+    /// Absolute data offset, shared by concurrent ranged reads of this file.
+    data_offset: OnceCell<u64>,
 }
 
 impl fmt::Debug for ZipStore {
@@ -236,12 +237,10 @@ impl ZipStore {
 }
 
 impl Inner {
-    async fn prepare(&self) -> Result<&Arc<Prepared>> {
+    async fn prepare(&self) -> Result<&Prepared> {
         self.prepared
             .get_or_try_init(|| async {
-                Prepared::load(self.store.clone(), self.location.clone(), &self.expected)
-                    .await
-                    .map(Arc::new)
+                Prepared::load(self.store.clone(), self.location.clone(), &self.expected).await
             })
             .await
     }
@@ -264,10 +263,10 @@ impl Prepared {
             version: archive_meta.version.clone(),
         };
         let archive = read_archive(&source).await?;
-        let entries: Vec<Entry> = archive.entries().cloned().collect();
-
-        let mut files = BTreeMap::new();
-        for (idx, entry) in entries.iter().enumerate() {
+        let mut entries = Vec::new();
+        let mut visible = BTreeMap::new();
+        for (idx, entry) in archive.entries().enumerate() {
+            entries.push(EntryInfo::from_entry(entry, None));
             if !matches!(entry.kind(), rc_zip::EntryKind::File) {
                 continue;
             }
@@ -277,7 +276,7 @@ impl Prepared {
             };
             match Path::parse(name) {
                 Ok(p) => {
-                    if files.insert(p, idx).is_some() {
+                    if visible.insert(p, (idx, entry)).is_some() {
                         tracing::warn!(name, "duplicate zip entry; using the last");
                     }
                 }
@@ -285,42 +284,35 @@ impl Prepared {
             }
         }
 
-        let mut paths: Vec<Option<Path>> = vec![None; entries.len()];
-        for (path, idx) in &files {
-            paths[*idx] = Some(path.clone());
-        }
+        // Only the last entry for each path is exposed as a file.
+        let files = visible
+            .into_iter()
+            .map(|(path, (idx, entry))| {
+                entries[idx].path = Some(path.clone());
+                let file = File {
+                    entry: entry.clone(),
+                    data_offset: OnceCell::new(),
+                };
+                (path, file)
+            })
+            .collect();
         let info = ArchiveInfo {
             size: archive.size(),
             comment: archive.comment().to_owned(),
             encoding: archive.encoding().into(),
-            entries: entries
-                .iter()
-                .zip(paths)
-                .map(|(e, p)| EntryInfo::from_entry(e, p))
-                .collect(),
+            entries,
         };
 
         Ok(Self {
             source,
             archive_meta,
             info,
-            entries,
             files,
-            data_offsets: Default::default(),
         })
     }
 
-    fn entry(&self, idx: usize) -> &Entry {
-        // indices come from enumerating the entries
-        &self.entries[idx]
-    }
-
-    fn lookup(&self, location: &Path) -> Result<(usize, &Entry)> {
-        let idx = *self
-            .files
-            .get(location)
-            .ok_or_else(|| not_found(location))?;
-        Ok((idx, self.entry(idx)))
+    fn lookup(&self, location: &Path) -> Result<&File> {
+        self.files.get(location).ok_or_else(|| not_found(location))
     }
 
     fn object_meta(&self, location: &Path, entry: &Entry) -> ObjectMeta {
@@ -341,9 +333,9 @@ impl Prepared {
     ///
     /// The header is fetched at most once per entry, even under concurrent calls;
     /// if the fetch fails, a later call will retry.
-    async fn data_offset(&self, idx: usize, entry: &Entry) -> Result<u64> {
-        let cell = Arc::clone(self.data_offsets.lock().unwrap().entry(idx).or_default());
-        cell.get_or_try_init(|| self.read_data_offset(entry))
+    async fn data_offset(&self, file: &File) -> Result<u64> {
+        file.data_offset
+            .get_or_try_init(|| self.read_data_offset(&file.entry))
             .await
             .copied()
     }
@@ -390,7 +382,7 @@ impl Prepared {
         self.files
             .iter()
             .filter(|(p, _)| prefix.is_none_or(|pre| p.prefix_matches(pre)))
-            .map(|(p, idx)| Ok(self.object_meta(p, self.entry(*idx))))
+            .map(|(p, file)| Ok(self.object_meta(p, &file.entry)))
             .collect()
     }
 
@@ -399,7 +391,7 @@ impl Prepared {
         let prefix = prefix.unwrap_or(&root);
         let mut common_prefixes = BTreeSet::new();
         let mut objects = Vec::new();
-        for (path, idx) in &self.files {
+        for (path, file) in &self.files {
             let Some(mut rest) = path.prefix_match(prefix) else {
                 continue;
             };
@@ -409,7 +401,7 @@ impl Prepared {
             if rest.next().is_some() {
                 common_prefixes.insert(prefix.clone().join(first));
             } else {
-                objects.push(self.object_meta(path, self.entry(*idx)));
+                objects.push(self.object_meta(path, &file.entry));
             }
         }
         ListResult {
@@ -520,7 +512,8 @@ impl ObjectStore for ZipStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let prep = self.inner.prepare().await?;
-        let (idx, entry) = prep.lookup(location)?;
+        let file = prep.lookup(location)?;
+        let entry = &file.entry;
         let meta = prep.object_meta(location, entry);
         options.check_preconditions(&meta)?;
 
@@ -537,7 +530,7 @@ impl ObjectStore for ZipStore {
             });
         } else if matches!(entry.method, Method::Store) && options.range.is_some() {
             // Uncompressed: read the requested bytes directly.
-            let data = prep.data_offset(idx, entry).await?;
+            let data = prep.data_offset(file).await?;
             prep.source
                 .stream(data + range.start..data + range.end)
                 .await?
