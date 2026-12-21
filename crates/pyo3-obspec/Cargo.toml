@@ -1,0 +1,26 @@
+[package]
+name = "pyo3-obspec"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:pyo3-bytes"]
+object_store = ["dep:object_store", "dep:chrono"]
+
+[dependencies]
+bytes.workspace = true
+chrono = { version = "0.4", optional = true, default-features = false }
+jiff = { version = "1", default-features = false, features = ["std"] }
+futures.workspace = true
+object_store = { workspace = true, optional = true }
+pyo3-bytes = { version = "0.8", optional = true }
+pyo3 = { workspace = true, optional = true, features = [
+    "bytes",
+    "multiple-pymethods",
+] }
+pyo3-async-runtimes = { version = "0.30", optional = true, features = [
+    "tokio-runtime",
+] }
