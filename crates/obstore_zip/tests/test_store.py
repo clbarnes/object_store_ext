@@ -45,6 +45,21 @@ def store(inner: LocalStore) -> ZipStore:
     )
 
 
+@pytest.mark.parametrize("comment", ["", "archive comment"])
+def test_archive_metadata(tmp_path: Path, comment: str) -> None:
+    path = tmp_path / "metadata.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("file", b"hello")
+        archive.comment = comment.encode()
+    store = ZipStore(LocalStore(prefix=str(tmp_path)), path.name)
+    assert store.archive_size() is None
+    assert store.archive_comment() is None
+    assert not store.is_prepared
+    store.prepare()
+    assert store.archive_size() == path.stat().st_size
+    assert store.archive_comment() == comment
+
+
 def test_reads(store: ZipStore) -> None:
     reader: Reads = store
     assert not store.is_prepared
