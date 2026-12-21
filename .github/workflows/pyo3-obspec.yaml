@@ -1,0 +1,81 @@
+name: pyo3-obspec
+
+on:
+    push:
+        branches: [main]
+        paths: &paths
+            - "crates/pyo3-obspec/**"
+            - "Cargo.toml"
+            - "Cargo.lock"
+            - ".github/workflows/pyo3-obspec.yaml"
+    pull_request:
+        paths: *paths
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    CARGO_TERM_COLOR: always
+    RUSTFLAGS: -D warnings
+    RUSTDOCFLAGS: -D warnings
+    CRATE: pyo3-obspec
+
+jobs:
+    fmt:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v6
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt
+            - run: cargo fmt -p "$CRATE" -- --check
+
+    lint:
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                features: &features
+                    - "--no-default-features"
+                    - "--no-default-features --features object_store"
+                    - ""
+                    - "--all-features"
+        steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-python@v6
+              with:
+                  python-version: "3.13"
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: clippy
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.features }}
+            - run: cargo clippy --locked -p "$CRATE" --all-targets ${{ matrix.features }}
+            - run: cargo doc --locked -p "$CRATE" --no-deps ${{ matrix.features }}
+
+    test:
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, macos-latest, windows-latest]
+                features: *features
+        steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-python@v6
+              if: matrix.features == '' || matrix.features == '--all-features'
+              with:
+                  python-version: "3.13"
+            - if: matrix.features == '--all-features'
+              run: python -m pip install "obspec>=0.1,<0.2"
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.features }}
+            - run: cargo test --locked -p ${{ env.CRATE }} ${{ matrix.features }}
