@@ -63,5 +63,6 @@ jobs:
               with:
                   python-version: ${{ matrix.python }}
                   cache-dependency-glob: crates/obstore_zip/uv.lock
-            - run: uv run --locked pytest -q
+            # Rust sources can change without invalidating uv's cached wheel.
+            - run: uv run --locked --reinstall-package obstore-zip pytest -q
             - run: uv run --locked --with mypy mypy obstore_zip.pyi tests
