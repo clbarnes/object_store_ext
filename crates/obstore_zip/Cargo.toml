@@ -1,0 +1,17 @@
+[package]
+name = "obstore_zip"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+object_store_zip = { path = "../object_store_zip", default-features = false, features = [
+    "deflate",
+] }
+pyo3.workspace = true
+pyo3-obspec = { path = "../pyo3-obspec", features = ["object_store"] }
+pyo3-object_store = "0.13"
